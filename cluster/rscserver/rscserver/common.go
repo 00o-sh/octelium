@@ -141,6 +141,7 @@ func (s *Server) doGetWithCache(ctx context.Context, req *rmetav1.GetOptions, ap
 	if err != nil {
 		return nil, err
 	}
+	defer release()
 
 	var attr []byte
 
@@ -274,6 +275,10 @@ func (s *Server) doCreate(ctx context.Context, req umetav1.ResourceObjectI, api,
 		}
 	}
 
+	defer onPanic(func() {
+		s.resyncAfterPanic(ctx, orig, api, version, kind)
+	})
+
 	_, err = s.doExec(ctx, sqln, sqlargs...)
 	if err != nil {
 		if !postgresutils.IsUniqueViolation(err) {
@@ -380,6 +385,10 @@ func (s *Server) doUpdate(ctx context.Context, req umetav1.ResourceObjectI, api,
 		}
 	}
 
+	defer onPanic(func() {
+		s.resyncAfterPanic(ctx, old, api, version, kind)
+	})
+
 	var res sql.Result
 	if tx != nil {
 		res, err = tx.ExecContext(ctx, sqln, sqlargs...)
@@ -453,6 +462,7 @@ func (s *Server) lockResourceVersion(ctx context.Context,
 	if err != nil {
 		return nil, err
 	}
+	defer onPanic(release)
 
 	sqlTx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -547,6 +557,7 @@ func (s *Server) doList(ctx context.Context,
 	filters = append(filters, goqu.C("api").Eq(api))
 	filters = append(filters, goqu.C("version").Eq(version))
 	filters = append(filters, goqu.C("kind").Eq(kind))
+	filters = append(filters, goqu.C("id").Gt(0))
 
 	if err := checkListOptions(req); err != nil {
 		return nil, nil, rerr.InvalidWithErr(err)
@@ -880,6 +891,10 @@ func (s *Server) doDelete(ctx context.Context, req *rmetav1.DeleteOptions, api, 
 			return nil, err
 		}
 	}
+
+	defer onPanic(func() {
+		s.resyncAfterPanic(ctx, itm, api, version, kind)
+	})
 
 	_, err = s.doExec(ctx, sqln, sqlargs...)
 	if err != nil {
