@@ -33,7 +33,6 @@ import (
 	"github.com/octelium/octelium/cluster/common/tests"
 	"github.com/octelium/octelium/cluster/common/tests/tstuser"
 	"github.com/octelium/octelium/cluster/common/vutils"
-	"github.com/octelium/octelium/cluster/common/watchers"
 	"github.com/octelium/octelium/pkg/apiutils/umetav1"
 	"github.com/octelium/octelium/pkg/common/pbutils"
 	"github.com/octelium/octelium/pkg/utils/utilrand"
@@ -51,10 +50,11 @@ func TestWatchResync(t *testing.T) {
 	})
 
 	octeliumC := tst.C.OcteliumC
-	adminSrv := admin.NewServer(&admin.Opts{
+	adminSrv, err := admin.NewServer(ctx, &admin.Opts{
 		OcteliumC:  octeliumC,
 		IsEmbedded: true,
 	})
+	assert.Nil(t, err)
 	usrSrv := user.NewServer(octeliumC)
 
 	srv, err := New(ctx, octeliumC)
@@ -147,9 +147,7 @@ func TestWatchResync(t *testing.T) {
 	pt := genPolicyTrigger()
 	livePt := genPolicyTrigger()
 
-	assert.Nil(t, srv.runWatchers(ctx, &watchers.Opts{
-		ResyncInterval: 2 * time.Second,
-	}))
+	assert.Nil(t, srv.runWatchers(ctx, 2*time.Second))
 
 	hasPolicyTrigger := func(uid string) bool {
 		return slices.ContainsFunc(srv.policyTriggerCtl.getPolicyTriggers(), func(p *corev1.PolicyTrigger) bool {

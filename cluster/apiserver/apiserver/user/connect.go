@@ -42,6 +42,7 @@ import (
 	"github.com/octelium/octelium/pkg/utils/utilrand"
 	"go.uber.org/zap"
 	"golang.zx2c4.com/wireguard/wgctrl/wgtypes"
+	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 )
@@ -55,7 +56,11 @@ const (
 	lastSeenRetryInterval  = 1 * time.Minute
 	lastSeenUpdateTimeout  = 30 * time.Second
 
+	connectMaxAttempts    = 5
 	disconnectMaxAttempts = 5
+
+	hostedServicesPageSize    = 500
+	hostedServicesMaxPageSize = 32 * 1024 * 1024
 )
 
 func checkIfCanConnect(i *userctx.UserCtx) error {
@@ -163,17 +168,14 @@ func (s *Server) setupConnection(ctx context.Context, i *userctx.UserCtx,
 	req *userv1.ConnectRequest_Initialize) (
 	*userv1.ConnectResponse, *corev1.Session_Status_Connection, error) {
 
-	release, err := s.setupLimiter.acquire(ctx)
+	release, err := s.setupLimiter.acquire(ctx, i.Session.Metadata.Uid)
 	if err != nil {
 		return nil, nil, err
 	}
 	defer release()
 
-	if i.Session.Status.Connection != nil {
-		zap.L().Debug("There is an old active Connection on this Session. Disconnecting it first...")
-		if _, err := s.doDisconnect(ctx, i); err != nil {
-			return nil, nil, err
-		}
+	if _, err := s.doDisconnect(ctx, i); err != nil {
+		return nil, nil, err
 	}
 
 	return s.doInitConnect(ctx, req)
@@ -556,26 +558,9 @@ func (s *Server) doInitConnect(ctx context.Context,
 		svcOpts := req.ServiceOptions
 
 		if svcOpts.ServeAll || len(svcOpts.Services) > 0 {
-
-			svcs, err := s.octeliumC.CoreC().ListService(ctx, &rmetav1.ListOptions{
-				SpecLabels: map[string]string{
-					fmt.Sprintf("host-user-%s", i.User.Metadata.Name): i.User.Metadata.Uid,
-				},
-			})
-			if err != nil {
+			if err := s.setConnectionUpstreams(ctx, i.User, sess); err != nil {
 				return nil, nil, serr.InternalWithErr(err)
 			}
-			zap.L().Debug("Found candidate Services to serve by User",
-				zap.Int("len", len(svcs.Items)), zap.String("user", i.User.Metadata.Name))
-
-			for _, svc := range svcs.Items {
-				if upstream.ServeService(svc, sess) {
-					if err := upstream.SetConnectionUpstreams(ctx, s.octeliumC, sess, svc); err != nil {
-						return nil, nil, serr.InternalWithErr(err)
-					}
-				}
-			}
-
 		}
 	}
 
@@ -592,13 +577,85 @@ func (s *Server) doInitConnect(ctx context.Context,
 	connState.GetState().WireguardPresharedKeyRoot = wgPSKRoot
 
 	needsRelease = false
-	_, err = s.octeliumC.CoreC().UpdateSession(ctx, sess)
-	if err != nil {
+	if err := s.setSessionConnection(ctx, sess); err != nil {
 		needsRelease = grpcerr.IsNotFound(err) || grpcerr.IsResourceChanged(err)
 		return nil, nil, serr.InternalWithErr(err)
 	}
 
 	return connState, sess.Status.Connection, nil
+}
+
+func (s *Server) setConnectionUpstreams(ctx context.Context, usr *corev1.User, sess *corev1.Session) error {
+	for page := uint32(0); ; page++ {
+		svcs, err := s.octeliumC.CoreC().ListService(ctx, &rmetav1.ListOptions{
+			SpecLabels: map[string]string{
+				fmt.Sprintf("host-user-%s", usr.Metadata.Name): usr.Metadata.Uid,
+			},
+			Paginate:     true,
+			Page:         page,
+			ItemsPerPage: hostedServicesPageSize,
+		}, grpc.MaxCallRecvMsgSize(hostedServicesMaxPageSize))
+		if err != nil {
+			if page > 0 && grpcerr.IsNotFound(err) {
+				return nil
+			}
+			return err
+		}
+
+		zap.L().Debug("Found candidate Services to serve by User",
+			zap.Int("len", len(svcs.Items)), zap.Uint32("page", page), zap.String("user", usr.Metadata.Name))
+
+		for _, svc := range svcs.Items {
+			if upstream.ServeService(svc, sess) {
+				if err := upstream.SetConnectionUpstreams(ctx, s.octeliumC, sess, svc); err != nil {
+					return err
+				}
+			}
+		}
+
+		if svcs.ListResponseMeta == nil || !svcs.ListResponseMeta.HasMore {
+			return nil
+		}
+	}
+}
+
+func (s *Server) setSessionConnection(ctx context.Context, sess *corev1.Session) error {
+	conn := sess.Status.Connection
+
+	for attempt := 1; ; attempt++ {
+		_, err := s.octeliumC.CoreC().UpdateSession(ctx, sess)
+		if err == nil || !grpcerr.IsResourceChanged(err) {
+			return err
+		}
+
+		cur, getErr := s.octeliumC.CoreC().GetSession(ctx, &rmetav1.GetOptions{Uid: sess.Metadata.Uid})
+		if getErr != nil {
+			return getErr
+		}
+
+		if isSameConnection(cur.Status.Connection, conn) {
+			return nil
+		}
+
+		if attempt >= connectMaxAttempts || !canRetryConnection(cur, sess) {
+			return err
+		}
+
+		zap.L().Debug("The Session has changed while connecting it. Retrying...",
+			zap.String("uid", sess.Metadata.Uid), zap.Int("attempt", attempt))
+
+		sess = cur
+		sess.Status.IsConnected = true
+		sess.Status.Connection = conn
+		sess.Status.TotalConnections = sess.Status.TotalConnections + 1
+	}
+}
+
+func canRetryConnection(cur, sess *corev1.Session) bool {
+	return cur.Status.TotalConnections+1 == sess.Status.TotalConnections &&
+		cur.Status.IsLocked == sess.Status.IsLocked &&
+		cur.Status.AuthenticatorAction == sess.Status.AuthenticatorAction &&
+		pbutils.IsEqual(cur.Spec, sess.Spec)
 }
 
 func (s *Server) getWireGuardPresharedKeyRoot(ctx context.Context,
@@ -701,21 +758,19 @@ func (s *Server) tryDisconnectConnection(ctx context.Context, i *userctx.UserCtx
 
 	upstream.SetDisconnected(sess, pbutils.Now())
 
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), connectStateTimeout)
+	defer cancel()
+
 	if _, err := s.octeliumC.CoreC().UpdateSession(ctx, sess); err != nil {
 		return nil, serr.InternalWithErr(err)
 	}
 
-	{
-		ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), connectStateTimeout)
-		defer cancel()
-
-		s.releaseConnectionAddresses(ctx, &corev1.Session{
-			Metadata: sess.Metadata,
-			Status: &corev1.Session_Status{
-				Connection: conn,
-			},
-		})
-	}
+	s.releaseConnectionAddresses(ctx, &corev1.Session{
+		Metadata: sess.Metadata,
+		Status: &corev1.Session_Status{
+			Connection: conn,
+		},
+	})
 
 	zap.L().Debug("Successfully disconnected Session", zap.String("sess", i.Session.Metadata.Name))
 

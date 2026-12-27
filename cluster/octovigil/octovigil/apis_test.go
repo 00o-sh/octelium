@@ -391,7 +391,8 @@ func newAuthorizationService(t *testing.T) (*internalService, *authorizationCore
 	assert.Nil(t, err)
 	srv.s.commonMetrics, err = newCommonMetrics(t.Context())
 	assert.Nil(t, err)
-	srv.s.coreSrv = admin.NewServer(&admin.Opts{OcteliumC: srv.s.octeliumC, IsEmbedded: true})
+	srv.s.coreSrv, err = admin.NewServer(t.Context(), &admin.Opts{OcteliumC: srv.s.octeliumC, IsEmbedded: true})
+	assert.Nil(t, err)
 	srv.s.policyTriggerCtl = &policyTriggerCtl{ptMap: make(map[string]*corev1.PolicyTrigger)}
 	v4 := netip.MustParsePrefix("100.64.0.0/10")
 	v6 := netip.MustParsePrefix("fd00::/64")
@@ -658,9 +659,8 @@ func TestEvaluateRPC(t *testing.T) {
 func TestInternalRPCConcurrentIdentities(t *testing.T) {
 	srv, coreC := newAuthorizationService(t)
 	listener := bufconn.Listen(1024 * 1024)
-	server := grpc.NewServer()
+	server := srv.s.newGRPCServer()
 	srv.s.grpcSrv = server
-	coctovigilv1.RegisterInternalServiceServer(server, srv)
 	done := make(chan error, 1)
 	go func() { done <- server.Serve(listener) }()
 	t.Cleanup(func() {
@@ -1138,9 +1138,8 @@ func TestInternalRPCMalformedRequests(t *testing.T) {
 	coreC.service.Spec.IsAnonymous = true
 	coreC.service.Spec.Authorization.EnableAnonymous = true
 	listener := bufconn.Listen(1024 * 1024)
-	server := grpc.NewServer()
+	server := srv.s.newGRPCServer()
 	srv.s.grpcSrv = server
-	coctovigilv1.RegisterInternalServiceServer(server, srv)
 	done := make(chan error, 1)
 	go func() { done <- server.Serve(listener) }()
 	t.Cleanup(func() {
@@ -1787,9 +1786,8 @@ func newIdentityService(t *testing.T) (*internalService, *authorizationCoreC, *d
 func newIdentityRPCClient(t *testing.T, srv *internalService) coctovigilv1.InternalServiceClient {
 	t.Helper()
 	listener := bufconn.Listen(1024 * 1024)
-	server := grpc.NewServer()
+	server := srv.s.newGRPCServer()
 	srv.s.grpcSrv = server
-	coctovigilv1.RegisterInternalServiceServer(server, srv)
 	done := make(chan error, 1)
 	go func() { done <- server.Serve(listener) }()
 	t.Cleanup(func() {

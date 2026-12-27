@@ -20,6 +20,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -34,6 +35,7 @@ import (
 	"github.com/octelium/octelium/cluster/common/octeliumc"
 	"github.com/octelium/octelium/cluster/common/tests"
 	"github.com/octelium/octelium/cluster/common/tests/tstuser"
+	"github.com/octelium/octelium/cluster/common/upstream"
 	"github.com/octelium/octelium/cluster/common/userctx"
 	"github.com/octelium/octelium/cluster/common/wgutils"
 	"github.com/octelium/octelium/pkg/common/pbutils"
@@ -43,6 +45,7 @@ import (
 	"github.com/pkg/errors"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"go.uber.org/zap"
 	"golang.zx2c4.com/wireguard/wgctrl/wgtypes"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
@@ -1243,7 +1246,10 @@ type failingCoreC struct {
 	mu               sync.Mutex
 	updateSessionErr error
 	updateSessionFn  func(in *corev1.Session)
+	updatedSessionFn func()
+	getSessionFn     func() error
 	getServiceFn     func() error
+	listServiceFn    func(in *rmetav1.ListOptions) error
 	updateConfigs    int
 }
 
@@ -1268,6 +1274,32 @@ func (c *failingCoreC) setUpdateSessionFn(fn func(in *corev1.Session)) {
 	c.updateSessionFn = fn
 }
 
+func (c *failingCoreC) setUpdatedSessionFn(fn func()) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.updatedSessionFn = fn
+}
+
+func (c *failingCoreC) setGetSessionFn(fn func() error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.getSessionFn = fn
+}
+
+func (c *failingCoreC) GetSession(ctx context.Context,
+	in *rmetav1.GetOptions, opts ...grpc.CallOption) (*corev1.Session, error) {
+	c.mu.Lock()
+	fn := c.getSessionFn
+	c.mu.Unlock()
+	if fn != nil {
+		if err := fn(); err != nil {
+			return nil, err
+		}
+	}
+
+	return c.ResourceServiceClient.GetSession(ctx, in, opts...)
+}
+
 func (c *failingCoreC) setErrs(updateSessionErr, getServiceErr error) {
 	c.setHooks(updateSessionErr, func() error {
 		return getServiceErr
@@ -1286,6 +1318,7 @@ func (c *failingCoreC) UpdateSession(ctx context.Context,
 	c.mu.Lock()
 	err := c.updateSessionErr
 	fn := c.updateSessionFn
+	updatedFn := c.updatedSessionFn
 	c.mu.Unlock()
 	if err != nil {
 		return nil, err
@@ -1295,7 +1328,15 @@ func (c *failingCoreC) UpdateSession(ctx context.Context,
 		fn(in)
 	}
 
-	return c.ResourceServiceClient.UpdateSession(ctx, in, opts...)
+	ret, err := c.ResourceServiceClient.UpdateSession(ctx, in, opts...)
+	if err == nil && updatedFn != nil {
+		updatedFn()
+		if err := ctx.Err(); err != nil {
+			return nil, status.FromContextError(err).Err()
+		}
+	}
+
+	return ret, err
 }
 
 func (c *failingCoreC) GetService(ctx context.Context,
@@ -1310,6 +1351,26 @@ func (c *failingCoreC) GetService(ctx context.Context,
 	}
 
 	return c.ResourceServiceClient.GetService(ctx, in, opts...)
+}
+
+func (c *failingCoreC) setListServiceFn(fn func(in *rmetav1.ListOptions) error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.listServiceFn = fn
+}
+
+func (c *failingCoreC) ListService(ctx context.Context,
+	in *rmetav1.ListOptions, opts ...grpc.CallOption) (*corev1.ServiceList, error) {
+	c.mu.Lock()
+	fn := c.listServiceFn
+	c.mu.Unlock()
+	if fn != nil {
+		if err := fn(in); err != nil {
+			return nil, err
+		}
+	}
+
+	return c.ResourceServiceClient.ListService(ctx, in, opts...)
 }
 
 type failingOcteliumC struct {
@@ -1430,6 +1491,541 @@ func TestDoInitConnectReleaseAddresses(t *testing.T) {
 	}
 }
 
+func TestDoInitConnectHostedServices(t *testing.T) {
+	ctx := context.Background()
+
+	tst, err := tests.Initialize(nil)
+	require.Nil(t, err, "%+v", err)
+	t.Cleanup(func() {
+		tst.Destroy()
+	})
+	t.Cleanup(zap.ReplaceGlobals(zap.NewNop()))
+
+	coreC := &failingCoreC{
+		ResourceServiceClient: tst.C.OcteliumC.CoreC(),
+	}
+	usrSrv := NewServer(&failingOcteliumC{
+		ClientInterface: tst.C.OcteliumC,
+		coreC:           coreC,
+	})
+	_, adminSrv := newFakeServers(tst.C)
+
+	newUsr := func() *tstuser.User {
+		ret, err := tstuser.NewUserWithType(tst.C.OcteliumC, adminSrv, usrSrv, nil,
+			corev1.User_Spec_HUMAN, corev1.Session_Status_CLIENT)
+		require.Nil(t, err, "%+v", err)
+		return ret
+	}
+
+	newSvcs := func(usr *tstuser.User, count, size int) []*corev1.Service {
+		svc, err := adminSrv.CreateService(ctx, &corev1.Service{
+			Metadata: &metav1.Metadata{
+				Name: utilrand.GetRandomStringCanonical(8),
+			},
+			Spec: &corev1.Service_Spec{
+				Mode: corev1.Service_Spec_HTTP,
+				Config: &corev1.Service_Spec_Config{
+					Upstream: &corev1.Service_Spec_Config_Upstream{
+						Type: &corev1.Service_Spec_Config_Upstream_Url{
+							Url: "https://example.com",
+						},
+						User: usr.Usr.Metadata.Name,
+					},
+				},
+			},
+		})
+		require.Nil(t, err, "%+v", err)
+
+		first, err := tst.C.OcteliumC.CoreC().GetService(ctx, &rmetav1.GetOptions{Uid: svc.Metadata.Uid})
+		require.Nil(t, err, "%+v", err)
+
+		ret := []*corev1.Service{first}
+		for i := 1; i < count; i++ {
+			req := pbutils.Clone(first).(*corev1.Service)
+			req.Metadata = &metav1.Metadata{
+				Name:        fmt.Sprintf("%s-%d.default", usr.Usr.Metadata.Name, i),
+				SpecLabels:  first.Metadata.SpecLabels,
+				Description: strings.Repeat("a", size),
+			}
+			svc, err := tst.C.OcteliumC.CoreC().CreateService(ctx, req)
+			require.Nil(t, err, "%+v", err)
+			ret = append(ret, svc)
+		}
+		return ret
+	}
+
+	deleteSvcs := func(svcs []*corev1.Service) error {
+		for _, svc := range svcs {
+			if _, err := tst.C.OcteliumC.CoreC().DeleteService(ctx,
+				&rmetav1.DeleteOptions{Uid: svc.Metadata.Uid}); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+
+	connect := func(usr *tstuser.User, svcs ...*corev1.Service) ([]*userv1.HostedService, error) {
+		opts := &userv1.ConnectRequest_Initialize_ServiceOptions{
+			ServeAll: len(svcs) == 0,
+		}
+		for _, svc := range svcs {
+			opts.Services = append(opts.Services, &userv1.ConnectRequest_Initialize_ServiceOptions_Service{
+				Name: svc.Metadata.Name,
+			})
+		}
+
+		resp, err := usrSrv.DoInitConnect(usr.Ctx(), &userv1.ConnectRequest_Initialize{
+			ServiceOptions: opts,
+		})
+		return resp.GetState().GetServiceOptions().GetServices(), err
+	}
+
+	getPages := func() func() []uint32 {
+		var ret []uint32
+		coreC.setListServiceFn(func(in *rmetav1.ListOptions) error {
+			ret = append(ret, in.Page)
+			return nil
+		})
+		return func() []uint32 {
+			coreC.setListServiceFn(nil)
+			return ret
+		}
+	}
+
+	requireHosted := func(t *testing.T, usr *tstuser.User,
+		hosted []*userv1.HostedService, svcs []*corev1.Service) {
+		t.Helper()
+
+		usr.Resync()
+		require.True(t, usr.Session.Status.IsConnected)
+		upstreams := usr.Session.Status.Connection.Upstreams
+		require.Equal(t, len(svcs), len(hosted))
+		require.Equal(t, len(svcs), len(upstreams))
+		for i, svc := range svcs {
+			require.Equal(t, svc.Metadata.Name, hosted[i].Name)
+			require.Equal(t, uint32(23000+i), hosted[i].Port)
+			require.Equal(t, svc.Metadata.Uid, upstreams[i].ServiceRef.Uid)
+			require.Equal(t, int32(23000+i), upstreams[i].Port)
+		}
+	}
+
+	disconnect := func(t *testing.T, usr *tstuser.User) {
+		t.Helper()
+		_, err := usrSrv.Disconnect(usr.Ctx(), &userv1.DisconnectRequest{})
+		require.Nil(t, err, "%+v", err)
+		usr.Resync()
+	}
+
+	usr := newUsr()
+	svcs := newSvcs(usr, 2*hostedServicesPageSize+1, 5000)
+
+	otherUsr := newUsr()
+	otherSvcs := newSvcs(otherUsr, 6, 1024*1024)
+
+	t.Run("pages", func(t *testing.T) {
+		pages := getPages()
+		hosted, err := connect(usr)
+		require.Nil(t, err, "%+v", err)
+		assert.Equal(t, []uint32{0, 1, 2}, pages())
+		requireHosted(t, usr, hosted, svcs)
+		disconnect(t, usr)
+	})
+
+	t.Run("requested", func(t *testing.T) {
+		requested := []*corev1.Service{svcs[0], svcs[hostedServicesPageSize], svcs[len(svcs)-1]}
+		hosted, err := connect(usr, requested...)
+		require.Nil(t, err, "%+v", err)
+		requireHosted(t, usr, hosted, requested)
+		disconnect(t, usr)
+	})
+
+	t.Run("large-page", func(t *testing.T) {
+		pages := getPages()
+		hosted, err := connect(otherUsr)
+		require.Nil(t, err, "%+v", err)
+		assert.Equal(t, []uint32{0}, pages())
+		requireHosted(t, otherUsr, hosted, otherSvcs)
+		disconnect(t, otherUsr)
+	})
+
+	for _, tc := range []struct {
+		name string
+		page uint32
+		code codes.Code
+	}{
+		{name: "first-page-error", page: 0, code: codes.Internal},
+		{name: "first-page-not-found", page: 0, code: codes.NotFound},
+		{name: "later-page-error", page: 1, code: codes.Internal},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			before := getTestReliabilityActiveIndexes(t, tst)
+			coreC.setListServiceFn(func(in *rmetav1.ListOptions) error {
+				if in.Page == tc.page {
+					return status.Error(tc.code, "failed")
+				}
+				return nil
+			})
+			_, err := connect(usr)
+			coreC.setListServiceFn(nil)
+			assert.Equal(t, tc.code, status.Code(err))
+			assert.ElementsMatch(t, before, getTestReliabilityActiveIndexes(t, tst))
+
+			usr.Resync()
+			assert.False(t, usr.Session.Status.IsConnected)
+			assert.Nil(t, usr.Session.Status.Connection)
+		})
+	}
+
+	t.Run("full-last-page", func(t *testing.T) {
+		require.Nil(t, deleteSvcs(svcs[2*hostedServicesPageSize:]))
+		svcs = svcs[:2*hostedServicesPageSize]
+
+		pages := getPages()
+		hosted, err := connect(usr)
+		require.Nil(t, err, "%+v", err)
+		assert.Equal(t, []uint32{0, 1}, pages())
+		requireHosted(t, usr, hosted, svcs)
+		disconnect(t, usr)
+	})
+
+	t.Run("removed-page", func(t *testing.T) {
+		coreC.setListServiceFn(func(in *rmetav1.ListOptions) error {
+			if in.Page == 1 {
+				return deleteSvcs(svcs[hostedServicesPageSize:])
+			}
+			return nil
+		})
+		hosted, err := connect(usr)
+		coreC.setListServiceFn(nil)
+		require.Nil(t, err, "%+v", err)
+		requireHosted(t, usr, hosted, svcs[:hostedServicesPageSize])
+		disconnect(t, usr)
+	})
+}
+
+func TestDoInitConnectConflict(t *testing.T) {
+	ctx := context.Background()
+
+	tst, err := tests.Initialize(nil)
+	require.Nil(t, err)
+	t.Cleanup(func() {
+		tst.Destroy()
+	})
+
+	coreC := &failingCoreC{
+		ResourceServiceClient: tst.C.OcteliumC.CoreC(),
+	}
+	octeliumC := &failingOcteliumC{
+		ClientInterface: tst.C.OcteliumC,
+		coreC:           coreC,
+	}
+
+	usrSrv := NewServer(octeliumC)
+	otherSrv, adminSrv := newFakeServers(tst.C)
+
+	newUsr := func(t *testing.T) *tstuser.User {
+		usrT, err := tstuser.NewUserWithType(tst.C.OcteliumC, adminSrv, usrSrv, nil,
+			corev1.User_Spec_HUMAN, corev1.Session_Status_CLIENT)
+		require.Nil(t, err, "%+v", err)
+		return usrT
+	}
+
+	getSess := func(t *testing.T, usrT *tstuser.User) *corev1.Session {
+		sess, err := tst.C.OcteliumC.CoreC().GetSession(ctx,
+			&rmetav1.GetOptions{Uid: usrT.Session.Metadata.Uid})
+		require.Nil(t, err, "%+v", err)
+		return sess
+	}
+
+	updateSess := func(t *testing.T, usrT *tstuser.User, fn func(sess *corev1.Session)) {
+		sess := getSess(t, usrT)
+		fn(sess)
+		_, err := tst.C.OcteliumC.CoreC().UpdateSession(ctx, sess)
+		require.Nil(t, err, "%+v", err)
+	}
+
+	authenticate := func(sess *corev1.Session) {
+		sess.Status.TotalAuthentications = sess.Status.TotalAuthentications + 1
+	}
+
+	connect := func(usrT *tstuser.User, fn func(in *corev1.Session, attempt int)) (
+		*userv1.ConnectResponse, *corev1.Session_Status_Connection, int, error) {
+		var attempts int
+		coreC.setUpdateSessionFn(func(in *corev1.Session) {
+			attempts++
+			fn(in, attempts)
+		})
+		defer coreC.setUpdateSessionFn(nil)
+
+		connState, conn, err := usrSrv.doInitConnect(usrT.Ctx(), &userv1.ConnectRequest_Initialize{
+			ESSHEnable: true,
+		})
+		return connState, conn, attempts, err
+	}
+
+	requireConnected := func(t *testing.T, usrT *tstuser.User,
+		connState *userv1.ConnectResponse, conn *corev1.Session_Status_Connection, before []uint32) {
+		sess := getSess(t, usrT)
+		assert.True(t, sess.Status.IsConnected)
+		assert.True(t, pbutils.IsEqual(conn, sess.Status.Connection))
+		assert.True(t, sess.Status.Connection.ESSHEnable)
+		assert.Equal(t, uint32(1), sess.Status.TotalConnections)
+		require.Equal(t, 1, len(connState.GetState().Addresses))
+		assert.True(t, pbutils.IsEqual(connState.GetState().Addresses[0], sess.Status.Connection.Addresses[0]))
+
+		after := getTestReliabilityActiveIndexes(t, tst)
+		assert.Equal(t, len(before)+1, len(after))
+		assert.Contains(t, after, upstream.GetConnectionIndexes(sess)[0].Index)
+	}
+
+	t.Run("transient", func(t *testing.T) {
+		usrT := newUsr(t)
+		before := getTestReliabilityActiveIndexes(t, tst)
+		totalAuthentications := getSess(t, usrT).Status.TotalAuthentications
+
+		connState, conn, attempts, err := connect(usrT, func(in *corev1.Session, attempt int) {
+			if attempt < connectMaxAttempts {
+				updateSess(t, usrT, authenticate)
+			}
+		})
+		require.Nil(t, err, "%+v", err)
+		assert.Equal(t, connectMaxAttempts, attempts)
+
+		requireConnected(t, usrT, connState, conn, before)
+		assert.Equal(t, totalAuthentications+uint32(connectMaxAttempts-1),
+			getSess(t, usrT).Status.TotalAuthentications)
+	})
+
+	t.Run("persistent", func(t *testing.T) {
+		usrT := newUsr(t)
+		before := getTestReliabilityActiveIndexes(t, tst)
+
+		_, _, attempts, err := connect(usrT, func(in *corev1.Session, attempt int) {
+			updateSess(t, usrT, authenticate)
+		})
+		assert.True(t, grpcerr.IsResourceChanged(err), "%+v", err)
+		assert.Equal(t, connectMaxAttempts, attempts)
+
+		sess := getSess(t, usrT)
+		assert.False(t, sess.Status.IsConnected)
+		assert.Nil(t, sess.Status.Connection)
+		assert.Equal(t, uint32(0), sess.Status.TotalConnections)
+		assert.ElementsMatch(t, before, getTestReliabilityActiveIndexes(t, tst))
+	})
+
+	t.Run("already-stored", func(t *testing.T) {
+		usrT := newUsr(t)
+		before := getTestReliabilityActiveIndexes(t, tst)
+
+		connState, conn, attempts, err := connect(usrT, func(in *corev1.Session, attempt int) {
+			_, err := tst.C.OcteliumC.CoreC().UpdateSession(ctx, in)
+			assert.Nil(t, err, "%+v", err)
+			updateSess(t, usrT, authenticate)
+		})
+		require.Nil(t, err, "%+v", err)
+		assert.Equal(t, 1, attempts)
+
+		requireConnected(t, usrT, connState, conn, before)
+	})
+
+	t.Run("already-stored-in-last-attempt", func(t *testing.T) {
+		usrT := newUsr(t)
+		before := getTestReliabilityActiveIndexes(t, tst)
+
+		connState, conn, attempts, err := connect(usrT, func(in *corev1.Session, attempt int) {
+			if attempt < connectMaxAttempts {
+				updateSess(t, usrT, authenticate)
+				return
+			}
+
+			_, err := tst.C.OcteliumC.CoreC().UpdateSession(ctx, in)
+			assert.Nil(t, err, "%+v", err)
+		})
+		require.Nil(t, err, "%+v", err)
+		assert.Equal(t, connectMaxAttempts, attempts)
+
+		requireConnected(t, usrT, connState, conn, before)
+	})
+
+	t.Run("already-stored-then-disconnected", func(t *testing.T) {
+		usrT := newUsr(t)
+		before := getTestReliabilityActiveIndexes(t, tst)
+
+		_, _, attempts, err := connect(usrT, func(in *corev1.Session, attempt int) {
+			_, err := tst.C.OcteliumC.CoreC().UpdateSession(ctx, in)
+			assert.Nil(t, err, "%+v", err)
+			_, err = otherSrv.Disconnect(usrT.Ctx(), &userv1.DisconnectRequest{})
+			assert.Nil(t, err, "%+v", err)
+		})
+		assert.True(t, grpcerr.IsResourceChanged(err), "%+v", err)
+		assert.Equal(t, 1, attempts)
+
+		sess := getSess(t, usrT)
+		assert.False(t, sess.Status.IsConnected)
+		assert.Nil(t, sess.Status.Connection)
+		assert.Equal(t, 1, len(sess.Status.LastConnections))
+		assert.ElementsMatch(t, before, getTestReliabilityActiveIndexes(t, tst))
+	})
+
+	t.Run("already-stored-and-unavailable", func(t *testing.T) {
+		usrT := newUsr(t)
+		before := getTestReliabilityActiveIndexes(t, tst)
+
+		_, _, attempts, err := connect(usrT, func(in *corev1.Session, attempt int) {
+			_, err := tst.C.OcteliumC.CoreC().UpdateSession(ctx, in)
+			assert.Nil(t, err, "%+v", err)
+			coreC.setGetSessionFn(func() error {
+				return status.Error(codes.Unavailable, "unavailable")
+			})
+		})
+		coreC.setGetSessionFn(nil)
+		assert.Equal(t, codes.Internal, status.Code(err), "%+v", err)
+		assert.Equal(t, 1, attempts)
+
+		sess := getSess(t, usrT)
+		require.True(t, sess.Status.IsConnected)
+		after := getTestReliabilityActiveIndexes(t, tst)
+		assert.Equal(t, len(before)+1, len(after))
+		assert.Contains(t, after, upstream.GetConnectionIndexes(sess)[0].Index)
+
+		_, err = usrSrv.Disconnect(usrT.Ctx(), &userv1.DisconnectRequest{})
+		assert.Nil(t, err, "%+v", err)
+		assert.ElementsMatch(t, before, getTestReliabilityActiveIndexes(t, tst))
+	})
+
+	t.Run("takeover", func(t *testing.T) {
+		usrT := newUsr(t)
+		before := getTestReliabilityActiveIndexes(t, tst)
+
+		var newConn *corev1.Session_Status_Connection
+		_, _, attempts, err := connect(usrT, func(in *corev1.Session, attempt int) {
+			var err error
+			_, newConn, err = otherSrv.doInitConnect(usrT.Ctx(), &userv1.ConnectRequest_Initialize{})
+			assert.Nil(t, err, "%+v", err)
+		})
+		assert.True(t, grpcerr.IsResourceChanged(err), "%+v", err)
+		assert.Equal(t, 1, attempts)
+
+		sess := getSess(t, usrT)
+		assert.True(t, sess.Status.IsConnected)
+		assert.True(t, pbutils.IsEqual(newConn, sess.Status.Connection))
+		assert.Equal(t, uint32(1), sess.Status.TotalConnections)
+
+		after := getTestReliabilityActiveIndexes(t, tst)
+		assert.Equal(t, len(before)+1, len(after))
+		assert.Contains(t, after, upstream.GetConnectionIndexes(sess)[0].Index)
+	})
+
+	t.Run("removed", func(t *testing.T) {
+		usrT := newUsr(t)
+		before := getTestReliabilityActiveIndexes(t, tst)
+
+		_, _, attempts, err := connect(usrT, func(in *corev1.Session, attempt int) {
+			updateSess(t, usrT, authenticate)
+			coreC.setGetSessionFn(func() error {
+				_, err := tst.C.OcteliumC.CoreC().DeleteSession(ctx, &rmetav1.DeleteOptions{
+					Uid: usrT.Session.Metadata.Uid,
+				})
+				assert.Nil(t, err, "%+v", err)
+				return nil
+			})
+		})
+		coreC.setGetSessionFn(nil)
+		assert.True(t, grpcerr.IsNotFound(err), "%+v", err)
+		assert.Equal(t, 1, attempts)
+		assert.ElementsMatch(t, before, getTestReliabilityActiveIndexes(t, tst))
+	})
+
+	for _, tc := range []struct {
+		name string
+		fn   func(sess *corev1.Session)
+	}{
+		{
+			name: "rejected",
+			fn: func(sess *corev1.Session) {
+				sess.Spec.State = corev1.Session_Spec_REJECTED
+			},
+		},
+		{
+			name: "expires-earlier",
+			fn: func(sess *corev1.Session) {
+				sess.Spec.ExpiresAt = pbutils.Now()
+			},
+		},
+		{
+			name: "policy",
+			fn: func(sess *corev1.Session) {
+				sess.Spec.Authorization = &corev1.Session_Spec_Authorization{
+					Policies: []string{"deny-all"},
+				}
+			},
+		},
+		{
+			name: "locked",
+			fn: func(sess *corev1.Session) {
+				sess.Status.IsLocked = true
+			},
+		},
+		{
+			name: "authentication-required",
+			fn: func(sess *corev1.Session) {
+				sess.Status.AuthenticatorAction = corev1.Session_Status_AUTHENTICATION_REQUIRED
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			usrT := newUsr(t)
+			before := getTestReliabilityActiveIndexes(t, tst)
+
+			_, _, attempts, err := connect(usrT, func(in *corev1.Session, attempt int) {
+				if attempt < 2 {
+					updateSess(t, usrT, authenticate)
+					return
+				}
+				updateSess(t, usrT, tc.fn)
+			})
+			assert.True(t, grpcerr.IsResourceChanged(err), "%+v", err)
+			assert.Equal(t, 2, attempts)
+
+			sess := getSess(t, usrT)
+			assert.False(t, sess.Status.IsConnected)
+			assert.Nil(t, sess.Status.Connection)
+			assert.Equal(t, uint32(0), sess.Status.TotalConnections)
+			assert.ElementsMatch(t, before, getTestReliabilityActiveIndexes(t, tst))
+		})
+	}
+
+	t.Run("stream", func(t *testing.T) {
+		usrT := newUsr(t)
+		before := getTestReliabilityActiveIndexes(t, tst)
+
+		var attempts int
+		coreC.setUpdateSessionFn(func(in *corev1.Session) {
+			attempts++
+			if attempts < 3 {
+				updateSess(t, usrT, authenticate)
+			}
+		})
+		conn := startTestReliabilityConnect(t, usrSrv, usrT.Ctx())
+		coreC.setUpdateSessionFn(nil)
+		assert.Equal(t, 3, attempts)
+
+		sess := getSess(t, usrT)
+		assert.True(t, sess.Status.IsConnected)
+		assert.Equal(t, len(before)+1, len(getTestReliabilityActiveIndexes(t, tst)))
+
+		isActive, err := usrSrv.setConnectionLastSeen(ctx, usrT.Session.Metadata.Uid, sess.Status.Connection)
+		assert.Nil(t, err, "%+v", err)
+		assert.True(t, isActive)
+
+		conn.stop(t)
+		sess = getSess(t, usrT)
+		assert.False(t, sess.Status.IsConnected)
+		assert.Equal(t, 1, len(sess.Status.LastConnections))
+		assert.ElementsMatch(t, before, getTestReliabilityActiveIndexes(t, tst))
+	})
+}
+
 func TestDoInitConnectCanceledContext(t *testing.T) {
 	ctx := context.Background()
 
@@ -1543,6 +2139,52 @@ func TestDisconnectReleaseAddresses(t *testing.T) {
 		assert.False(t, sess.Status.IsConnected)
 		assert.Nil(t, sess.Status.Connection)
 		assert.Equal(t, 0, len(getActiveIndexes()))
+	}
+}
+
+func TestDisconnectCanceledContext(t *testing.T) {
+	c := newTstSetupLimit(t, 2, time.Minute)
+
+	for _, tc := range []struct {
+		name string
+		fn   func(ctx context.Context) error
+	}{
+		{
+			name: "disconnect",
+			fn: func(ctx context.Context) error {
+				_, err := c.s.Disconnect(ctx, &userv1.DisconnectRequest{})
+				return err
+			},
+		},
+		{
+			name: "connect",
+			fn: func(ctx context.Context) error {
+				err := <-c.connect(ctx).done
+				assert.NotNil(t, err)
+				return nil
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			usr := c.newUser(t)
+			conn := c.connect(usr.Ctx())
+			requireTstSetupState(t, conn)
+			usr.Resync()
+			assert.Equal(t, 1, len(getTestReliabilityActiveIndexes(t, c.tst)))
+
+			ctx, cancel := context.WithCancel(usr.Ctx())
+			defer cancel()
+			c.coreC.setUpdatedSessionFn(cancel)
+			defer c.coreC.setUpdatedSessionFn(nil)
+			assert.Nil(t, tc.fn(ctx))
+
+			usr.Resync()
+			assert.False(t, usr.Session.Status.IsConnected)
+			assert.Nil(t, usr.Session.Status.Connection)
+			assert.Equal(t, 0, len(getTestReliabilityActiveIndexes(t, c.tst)))
+			requireTstSetupLimiterIdle(t, c.s.setupLimiter)
+			conn.stop(t)
+		})
 	}
 }
 

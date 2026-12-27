@@ -48,10 +48,11 @@ func TestCache(t *testing.T) {
 		tst.Destroy()
 	})
 
-	adminSrv := admin.NewServer(&admin.Opts{
+	adminSrv, err := admin.NewServer(ctx, &admin.Opts{
 		OcteliumC:  tst.C.OcteliumC,
 		IsEmbedded: true,
 	})
+	assert.Nil(t, err)
 	usrSrv := user.NewServer(tst.C.OcteliumC)
 
 	grp, err := tst.C.OcteliumC.CoreC().CreateGroup(ctx, &corev1.Group{
@@ -239,6 +240,67 @@ func TestSessionCacheLifecycle(t *testing.T) {
 				assert.Nil(t, info)
 				assert.ErrorIs(t, err, SessionNotFound)
 			}
+		})
+	}
+}
+
+func TestSessionCachePanic(t *testing.T) {
+	sess := &corev1.Session{
+		Metadata: &metav1.Metadata{Uid: "sess-uid", Name: "sess"},
+		Status: &corev1.Session_Status{
+			Connection: &corev1.Session_Status_Connection{
+				Addresses: []*metav1.DualStackNetwork{{V4: "100.64.0.2/32", V6: "fd00::2/128"}},
+			},
+		},
+	}
+	invalid := &corev1.Session{
+		Metadata: sess.Metadata,
+	}
+	other := &corev1.Session{
+		Metadata: &metav1.Metadata{Uid: "other-uid", Name: "other"},
+		Status: &corev1.Session_Status{
+			Connection: &corev1.Session_Status_Connection{
+				Addresses: []*metav1.DualStackNetwork{{V4: "100.64.0.3/32", V6: "fd00::3/128"}},
+			},
+		},
+	}
+
+	for name, fn := range map[string]func(c *Cache, sess *corev1.Session) error{
+		"Set":    (*Cache).SetSession,
+		"Delete": (*Cache).DeleteSession,
+	} {
+		t.Run(name, func(t *testing.T) {
+			c, err := NewCache()
+			assert.Nil(t, err)
+			t.Cleanup(func() { c.Close() })
+			assert.Nil(t, c.SetSession(sess))
+			assert.Nil(t, c.SetSession(other))
+
+			for range 2 {
+				assert.Panics(t, func() { fn(c, invalid) })
+
+				for _, key := range []string{"sess-uid", "sess", "100.64.0.2", "fd00::2"} {
+					_, err := c.GetSession(key)
+					assert.ErrorIs(t, err, ErrNotFound, key)
+				}
+				for _, key := range []string{"other-uid", "other", "100.64.0.3", "fd00::3"} {
+					got, err := c.GetSession(key)
+					assert.Nil(t, err, key)
+					assert.Same(t, other, got)
+				}
+				assert.NotContains(t, c.sessions.ipKeys, "sess-uid")
+			}
+
+			assert.Nil(t, c.SetSession(sess))
+			for _, key := range []string{"sess-uid", "sess", "100.64.0.2", "fd00::2"} {
+				got, err := c.GetSession(key)
+				assert.Nil(t, err, key)
+				assert.Same(t, sess, got)
+			}
+			assert.Nil(t, c.DeleteSession(sess))
+			assert.Nil(t, c.DeleteSession(other))
+			assert.Empty(t, c.sessions.m)
+			assert.Empty(t, c.sessions.ipKeys)
 		})
 	}
 }
