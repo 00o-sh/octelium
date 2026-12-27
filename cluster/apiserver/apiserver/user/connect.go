@@ -88,14 +88,7 @@ func (s *Server) Connect(stream userv1.MainService_ConnectServer) error {
 		return serr.InvalidArg("First message must be initialize")
 	}
 
-	if i.Session.Status.Connection != nil {
-		zap.L().Debug("There is an old active Connection on this Session. Disconnecting it first...")
-		if _, err := s.doDisconnect(ctx, i); err != nil {
-			return err
-		}
-	}
-
-	connState, curConn, err := s.doInitConnect(ctx, req)
+	connState, curConn, err := s.setupConnection(ctx, i, req)
 	if err != nil {
 		return err
 	}
@@ -164,6 +157,26 @@ func (s *Server) Connect(stream userv1.MainService_ConnectServer) error {
 			lastSeenTimer.Reset(getNextLastSeenUpdateInterval(err))
 		}
 	}
+}
+
+func (s *Server) setupConnection(ctx context.Context, i *userctx.UserCtx,
+	req *userv1.ConnectRequest_Initialize) (
+	*userv1.ConnectResponse, *corev1.Session_Status_Connection, error) {
+
+	release, err := s.setupLimiter.acquire(ctx)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer release()
+
+	if i.Session.Status.Connection != nil {
+		zap.L().Debug("There is an old active Connection on this Session. Disconnecting it first...")
+		if _, err := s.doDisconnect(ctx, i); err != nil {
+			return nil, nil, err
+		}
+	}
+
+	return s.doInitConnect(ctx, req)
 }
 
 func getLastSeenUpdateInterval() time.Duration {
@@ -516,7 +529,7 @@ func (s *Server) doInitConnect(ctx context.Context,
 
 	sess.Status.TotalConnections = sess.Status.TotalConnections + 1
 
-	if err := upstream.AddAddressToConnectionWithClusterConfig(ctx, s.octeliumC, sess, cc); err != nil {
+	if err := s.addrManager.AddAddress(ctx, sess, cc); err != nil {
 		return nil, nil, serr.InternalWithErr(err)
 	}
 
@@ -600,7 +613,7 @@ func (s *Server) getWireGuardPresharedKeyRoot(ctx context.Context,
 }
 
 func (s *Server) releaseConnectionAddresses(ctx context.Context, sess *corev1.Session) {
-	if err := upstream.RemoveAllAddressFromConnection(ctx, s.octeliumC, sess); err != nil {
+	if err := s.addrManager.RemoveAllAddresses(ctx, sess); err != nil {
 		zap.L().Warn("Could not release the addresses of the Connection",
 			zap.String("sess", sess.Metadata.Name), zap.Error(err))
 	}
