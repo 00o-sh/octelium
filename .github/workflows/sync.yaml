@@ -8,12 +8,12 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Check out code into the Go module directory
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
 
       - name: Sync to GitLab
-        uses: keninkujovic/gitlab-sync@2.1.0
+        uses: keninkujovic/gitlab-sync@146f3c7a22c52a8b8a3de44604e4c077a7d72509 # 2.2.1
         with:
           gitlab_url: https://gitlab.com/octelium/octelium.git
           username: geoctl

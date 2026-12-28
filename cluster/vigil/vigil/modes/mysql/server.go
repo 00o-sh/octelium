@@ -325,6 +325,12 @@ func (s *Server) getDownstreamConn(c net.Conn) (*server.Conn, error) {
 		mysql.DEFAULT_COLLATION_ID, mysql.AUTH_NATIVE_PASSWORD, nil, s.tlsCfgMan.tlsCfg,
 		&server.DefaultAuthenticationProvider{})
 
+	// Packets are relayed as they are, and the downstream handshake completes before the
+	// upstream's capabilities are known, so only offer what every upstream can do.
+	if err := mysqlSrv.UnsetCapability(mysql.CLIENT_DEPRECATE_EOF); err != nil {
+		return nil, err
+	}
+
 	conn, err := mysqlSrv.NewCustomizedConn(c, &authHandler{}, server.EmptyHandler{})
 	if err != nil {
 		return nil, err

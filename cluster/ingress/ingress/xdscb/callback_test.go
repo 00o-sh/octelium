@@ -83,7 +83,7 @@ func request(t *testing.T, c *Callback, id int64, nonce, errMsg string) time.Dur
 		req.ErrorDetail = status.New(codes.InvalidArgument, errMsg).Proto()
 	}
 	startedAt := time.Now()
-	require.Nil(t, c.OnStreamRequest(id, req))
+	require.Nil(t, c.OnStreamRequest(t.Context(), id, req))
 	return time.Since(startedAt)
 }
 
@@ -154,8 +154,8 @@ func TestCallbackStreams(t *testing.T) {
 				}
 				request(t, c, id, "1", errMsg)
 				if id != 9 {
-					c.OnStreamClosed(id, nil)
-					c.OnStreamClosed(id, nil)
+					c.OnStreamClosed(t.Context(), id, nil)
+					c.OnStreamClosed(t.Context(), id, nil)
 				}
 				respond(t.Context(), c, id+100, "v1", "1")
 				assert.Zero(t, request(t, c, id+100, "1", "rejected"))

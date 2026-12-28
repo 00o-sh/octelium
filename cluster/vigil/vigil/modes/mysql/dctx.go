@@ -191,7 +191,20 @@ func (c *dctx) connect(ctx context.Context, lbManager *loadbalancer.LBManager, s
 				mysql.CLIENT_PLUGIN_AUTH_LENENC_CLIENT_DATA
 
 			conn.UnsetCapability(mirrorCaps)
-			conn.SetCapability(downstreamCaps & mirrorCaps)
+			// SetCapability takes one flag at a time. The other mirrorCaps are never
+			// offered to the downstream client (see getDownstreamConn).
+			for _, flag := range []uint32{
+				mysql.CLIENT_SESSION_TRACK,
+				mysql.CLIENT_MULTI_RESULTS,
+				mysql.CLIENT_PS_MULTI_RESULTS,
+			} {
+				if downstreamCaps&flag == 0 {
+					continue
+				}
+				if err := conn.SetCapability(flag); err != nil {
+					return err
+				}
+			}
 
 			conn.SetCapability(forcedOnCaps)
 

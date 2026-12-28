@@ -1,4 +1,4 @@
-FROM node:24 AS builder-web
+FROM node:26 AS builder-web
 
 COPY cluster/vigil/vigil/modes/webrdp/web/package /build
 ENV NODE_OPTIONS="--max-old-space-size=4096"
