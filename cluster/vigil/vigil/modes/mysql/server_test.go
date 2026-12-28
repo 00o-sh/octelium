@@ -31,6 +31,7 @@ import (
 	"context"
 
 	"github.com/go-mysql-org/go-mysql/client"
+	"github.com/go-mysql-org/go-mysql/mysql"
 	"github.com/octelium/octelium/apis/main/corev1"
 	"github.com/octelium/octelium/apis/main/metav1"
 	"github.com/octelium/octelium/apis/rsc/rmetav1"
@@ -744,6 +745,76 @@ func TestAuthorizationDeny(t *testing.T) {
 
 	{
 		assert.Nil(t, conn.PingContext(ctx))
+	}
+}
+
+func TestDownstreamCapabilities(t *testing.T) {
+	ctx := context.Background()
+
+	tst, err := tests.Initialize(nil)
+	assert.Nil(t, err, "%+v", err)
+	t.Cleanup(func() {
+		tst.Destroy()
+	})
+
+	ts := newTestMySQLServer(t, ctx, tst, []*corev1.Policy_Spec_Rule{
+		{
+			Effect: corev1.Policy_Spec_Rule_ALLOW,
+			Condition: &corev1.Condition{
+				Type: &corev1.Condition_MatchAny{
+					MatchAny: true,
+				},
+			},
+		},
+	}, nil)
+
+	for _, tc := range []struct {
+		name  string
+		flags []uint32
+	}{
+		{"none", nil},
+		{"sessionTrack", []uint32{mysql.CLIENT_SESSION_TRACK}},
+		{"multiResults", []uint32{mysql.CLIENT_MULTI_RESULTS, mysql.CLIENT_PS_MULTI_RESULTS}},
+		{"all", []uint32{mysql.CLIENT_SESSION_TRACK,
+			mysql.CLIENT_MULTI_RESULTS, mysql.CLIENT_PS_MULTI_RESULTS}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			conn, err := client.Connect(fmt.Sprintf("127.0.0.1:%d", ts.port), "root", "", "mysql",
+				func(c *client.Conn) error {
+					for _, flag := range tc.flags {
+						if err := c.SetCapability(flag); err != nil {
+							return err
+						}
+					}
+					return nil
+				})
+			require.Nil(t, err, "%+v", err)
+			defer conn.Close()
+
+			table := fmt.Sprintf("caps%s", utilrand.GetRandomStringCanonical(6))
+			for _, query := range []string{
+				fmt.Sprintf("CREATE TABLE %s (id INT PRIMARY KEY, status VARCHAR(50));", table),
+				fmt.Sprintf("INSERT INTO %s VALUES (1, 'a'), (2, 'a');", table),
+				"USE mysql;",
+			} {
+				_, err := conn.Execute(query)
+				require.Nil(t, err, "%+v", err)
+			}
+			defer conn.Execute(fmt.Sprintf("DROP TABLE %s;", table))
+
+			res, err := conn.Execute(fmt.Sprintf("UPDATE %s SET status = 'b';", table))
+			require.Nil(t, err, "%+v", err)
+			assert.Equal(t, uint64(2), res.AffectedRows)
+
+			res, err = conn.Execute(fmt.Sprintf("SELECT id, status FROM %s WHERE id > ?", table), 1)
+			require.Nil(t, err, "%+v", err)
+			require.Equal(t, 1, res.RowNumber())
+			status, err := res.GetStringByName(0, "status")
+			assert.Nil(t, err)
+			assert.Equal(t, "b", status)
+
+			assert.Nil(t, conn.Ping())
+		})
 	}
 }
 

@@ -373,7 +373,7 @@ var tstAcceptEncodings = []struct {
 	{"sdk", []string{"gzip, deflate, br, zstd"}, []string{"gzip"}, "zstd"},
 	{"zstd", []string{"zstd"}, []string{"gzip"}, "zstd"},
 	{"identity", []string{"identity"}, []string{"identity"}, ""},
-	{"identityAndZstd", []string{"identity", "zstd"}, []string{"gzip"}, ""},
+	{"identityAndZstd", []string{"identity", "zstd"}, []string{"gzip"}, "zstd"},
 	{"identityRefused", []string{"zstd, identity;q=0"}, []string{"gzip"}, "zstd"},
 }
 

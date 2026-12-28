@@ -94,7 +94,7 @@ func (c *Callback) OnDeltaStreamOpen(ctx context.Context, id int64, typ string) 
 	return nil
 }
 
-func (c *Callback) OnStreamClosed(id int64, node *corev3.Node) {
+func (c *Callback) OnStreamClosed(ctx context.Context, id int64, node *corev3.Node) {
 	c.mu.Lock()
 	s := c.streams[id]
 	delete(c.streams, id)
@@ -108,9 +108,9 @@ func (c *Callback) OnStreamClosed(id int64, node *corev3.Node) {
 	zap.L().Info("Envoy xDS stream closed", zap.Int64("id", id), zap.String("type", getTypeName(s.typ)))
 }
 
-func (c *Callback) OnDeltaStreamClosed(id int64, node *corev3.Node) {}
+func (c *Callback) OnDeltaStreamClosed(ctx context.Context, id int64, node *corev3.Node) {}
 
-func (c *Callback) OnStreamRequest(id int64, req *discovery.DiscoveryRequest) error {
+func (c *Callback) OnStreamRequest(ctx context.Context, id int64, req *discovery.DiscoveryRequest) error {
 	s := c.getStream(id)
 	if s == nil {
 		return nil
@@ -182,7 +182,7 @@ func getTypeName(typ string) string {
 	return typ[strings.LastIndex(typ, ".")+1:]
 }
 
-func (c *Callback) OnStreamDeltaRequest(id int64, req *discovery.DeltaDiscoveryRequest) error {
+func (c *Callback) OnStreamDeltaRequest(ctx context.Context, id int64, req *discovery.DeltaDiscoveryRequest) error {
 	return nil
 }
 func (c *Callback) OnFetchRequest(ctx context.Context, req *discovery.DiscoveryRequest) error {
@@ -203,7 +203,7 @@ func (c *Callback) OnStreamResponse(ctx context.Context, id int64, req *discover
 	resp.nonce = res.Nonce
 	resp.version = res.VersionInfo
 }
-func (c *Callback) OnStreamDeltaResponse(id int64, req *discovery.DeltaDiscoveryRequest, res *discovery.DeltaDiscoveryResponse) {
+func (c *Callback) OnStreamDeltaResponse(ctx context.Context, id int64, req *discovery.DeltaDiscoveryRequest, res *discovery.DeltaDiscoveryResponse) {
 }
 
 func (c *Callback) OnFetchResponse(*discovery.DiscoveryRequest, *discovery.DiscoveryResponse) {}

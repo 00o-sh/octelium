@@ -1,4 +1,4 @@
-FROM node:24 AS builder-web
+FROM node:26 AS builder-web
 
 COPY cluster/authserver/authserver/web/package /build
 RUN cd /build && npm ci && npm run build

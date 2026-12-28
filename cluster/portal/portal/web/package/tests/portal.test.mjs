@@ -595,7 +595,10 @@ for (const [name, browserType] of Object.entries({ chromium, firefox })) {
       assert.ok(
         await page.evaluate(() =>
           [500, 600, 700].every((weight) =>
-            document.fonts.check(`${weight} 13px "Plus Jakarta Sans"`),
+            document.fonts.check(
+              `${weight} 13px "Plus Jakarta Sans"`,
+              "Services",
+            ),
           ),
         ),
       );
